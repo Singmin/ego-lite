@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
+import { existsSync, realpathSync } from "node:fs";
 import {
   cp,
   lstat,
@@ -14,7 +15,8 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const TARGETS = [
   {
@@ -241,6 +243,38 @@ async function collectSkills(repositoryRoot, pluginRoot) {
   return skills;
 }
 
+export function resolveNpmCommand(
+  args,
+  {
+    platform = process.platform,
+    env = process.env,
+    execPath = process.execPath,
+    pathExists = existsSync,
+  } = {},
+) {
+  if (platform !== "win32") {
+    return { command: "npm", args };
+  }
+
+  const npmExecPath = env.npm_execpath?.trim();
+  if (npmExecPath && /(?:^|[\\/])npm-cli\.(?:c|m)?js$/i.test(npmExecPath)) {
+    return { command: execPath, args: [npmExecPath, ...args] };
+  }
+
+  const bundledNpmCli = win32.join(
+    win32.dirname(execPath),
+    "node_modules",
+    "npm",
+    "bin",
+    "npm-cli.js",
+  );
+  if (pathExists(bundledNpmCli)) {
+    return { command: execPath, args: [bundledNpmCli, ...args] };
+  }
+
+  return { command: "npm.cmd", args, options: { shell: true } };
+}
+
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
     encoding: "utf8",
@@ -413,18 +447,15 @@ async function packagePlugin(repositoryRoot, name, outputRoot) {
       }
       await validateLinks(stagingRoot, `Staged ${target.title} plugin`);
       if (target.npm) {
+        const npm = resolveNpmCommand([
+          "pack",
+          "--json",
+          "--ignore-scripts",
+          "--pack-destination",
+          temporaryRoot,
+        ]);
         const [packed] = JSON.parse(
-          run(
-            "npm",
-            [
-              "pack",
-              "--json",
-              "--ignore-scripts",
-              "--pack-destination",
-              temporaryRoot,
-            ],
-            { cwd: payloadRoot },
-          ),
+          run(npm.command, npm.args, { cwd: payloadRoot, ...npm.options }),
         );
         await rename(join(temporaryRoot, packed.filename), archive);
       } else {
@@ -469,7 +500,21 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(`package-plugins: ${error.message}`);
-  process.exitCode = 1;
-});
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      realpathSync(process.argv[1]) ===
+      realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+
+if (isMainModule()) {
+  main().catch((error) => {
+    console.error(`package-plugins: ${error.message}`);
+    process.exitCode = 1;
+  });
+}
